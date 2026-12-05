@@ -473,13 +473,33 @@ fn prompt_callback_url(login_url: &str) -> Result<String> {
     println!("  If the browser did not open, visit this URL manually:");
     println!("  {login_url}");
     println!("=======================================================");
-    let initial_clipboard = read_callback_from_clipboard();
     open_browser(login_url);
 
     print!("  Callback URL: ");
     use std::io::Write;
     std::io::stdout().flush().ok();
 
+    #[cfg(target_os = "linux")]
+    {
+        prompt_callback_linux()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("failed to read callback URL from stdin")?;
+        let url = line.trim().to_string();
+        if url.is_empty() {
+            return Err(anyhow!("no callback URL entered"));
+        }
+        Ok(url)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_callback_linux() -> Result<String> {
+    let initial_clipboard = read_callback_from_clipboard();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -526,6 +546,7 @@ fn open_browser(url: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_callback_from_clipboard() -> Option<String> {
     let commands: &[(&str, &[&str])] = &[
         ("wl-paste", &["--no-newline", "--type", "text/plain"]),
