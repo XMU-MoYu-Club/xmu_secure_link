@@ -387,7 +387,6 @@ fn install_app_routes(routes: &[String], connected: &ConnectedInfo) -> Option<In
     );
 
     let (mut added, mut existed, mut failed) = (0usize, 0usize, 0usize);
-    let mut installed = Vec::new();
     for cidr in &unique {
         let out = std::process::Command::new("netsh")
             .args([
@@ -404,7 +403,6 @@ fn install_app_routes(routes: &[String], connected: &ConnectedInfo) -> Option<In
         match out {
             Ok(o) if o.status.success() => {
                 added += 1;
-                installed.push(cidr.clone());
                 println!("[route]   + {cidr} -> if{if_index}");
             }
             Ok(o) => {
@@ -433,7 +431,7 @@ fn install_app_routes(routes: &[String], connected: &ConnectedInfo) -> Option<In
     Some(InstalledRoutes {
         interface: if_index.to_string(),
         gateway: connected.gateway.clone(),
-        cidrs: installed,
+        cidrs: unique,
     })
 }
 

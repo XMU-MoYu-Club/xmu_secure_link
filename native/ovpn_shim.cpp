@@ -400,17 +400,21 @@ class FfiClient : public OpenVPNClient
 #endif
 
   private:
+#ifdef USE_TUN_BUILDER
     openvpn::TunBuilderCapture &capture()
     {
         if (!tbc)
             tbc.reset(new openvpn::TunBuilderCapture);
         return *tbc;
     }
+#endif
 
     void *user_;
     ovpn_log_cb log_cb_;
     ovpn_event_cb event_cb_;
+#ifdef USE_TUN_BUILDER
     std::unique_ptr<openvpn::TunBuilderCapture> tbc;
+#endif
 };
 
 } // namespace
