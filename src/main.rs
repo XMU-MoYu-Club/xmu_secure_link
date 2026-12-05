@@ -20,8 +20,8 @@ struct ConnectedInfo {
 
 #[cfg(not(target_os = "linux"))]
 struct InstalledRoutes {
+    #[cfg(target_os = "windows")]
     interface: String,
-    gateway: String,
     cidrs: Vec<String>,
 }
 
@@ -364,7 +364,7 @@ fn configure_network(
     network.routes = install_app_routes(app_routes, connected);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 fn unique_cidrs(routes: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     routes
@@ -429,8 +429,8 @@ fn install_app_routes(routes: &[String], connected: &ConnectedInfo) -> Option<In
         unique.len()
     );
     Some(InstalledRoutes {
+        #[cfg(target_os = "windows")]
         interface: if_index.to_string(),
-        gateway: connected.gateway.clone(),
         cidrs: unique,
     })
 }

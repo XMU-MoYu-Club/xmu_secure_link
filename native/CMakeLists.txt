@@ -27,6 +27,7 @@ add_library(ovpnffi SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/ovpn_shim.cpp
     ${OVPN3}/client/ovpncli.cpp)
 target_include_directories(ovpnffi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${OVPN3}/client)
+target_compile_definitions(ovpnffi PRIVATE OVPN_FFI_EXPORTS)
 add_core_dependencies(ovpnffi)
 add_json_library(ovpnffi)
 target_link_libraries(ovpnffi xkey)
@@ -61,6 +62,12 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_target_properties(ovpnffi PROPERTIES
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "$ORIGIN")
+endif ()
+
+if (APPLE)
+    set_target_properties(ovpnffi PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "@loader_path")
 endif ()
 
 install(TARGETS ovpnffi

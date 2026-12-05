@@ -568,6 +568,7 @@ fn read_callback_from_clipboard() -> Option<String> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_callback_url(value: &str) -> bool {
     (value.starts_with("https://") || value.starts_with("http://"))
         && extract_query_param(value, "code").is_some()

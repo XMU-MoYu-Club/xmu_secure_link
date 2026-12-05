@@ -65,7 +65,27 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         dst.join("lib").display()
     );
-    println!("cargo:rustc-link-lib=dylib=ovpnffi");
+    match target_os.as_str() {
+        "windows" => {
+            let import_lib = dst.join("lib").join("ovpnffi.lib");
+            assert!(
+                import_lib.is_file(),
+                "CMake did not produce the ovpnffi import library at {}",
+                import_lib.display()
+            );
+            println!("cargo:rustc-link-arg={}", import_lib.display());
+        }
+        "macos" => {
+            let dylib = dst.join("lib").join("libovpnffi.dylib");
+            assert!(
+                dylib.is_file(),
+                "CMake did not produce libovpnffi.dylib at {}",
+                dylib.display()
+            );
+            println!("cargo:rustc-link-arg={}", dylib.display());
+        }
+        _ => println!("cargo:rustc-link-lib=dylib=ovpnffi"),
+    }
 
     // arm64 Linux 特判：补上 libovpnffi.so 依赖但没有传递出来的 jsoncpp/C++ runtime。
     if target_os == "linux" && target_arch == "aarch64" {
