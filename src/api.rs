@@ -467,7 +467,9 @@ fn pick_i64(containers: &[&Value], keys: &[&str]) -> Option<i64> {
 fn prompt_callback_url(login_url: &str) -> Result<String> {
     println!("\n=======================================================");
     println!("  Opening the SecureLink SSO page in your browser.");
-    println!("  Finish login, then paste the final callback URL here.");
+    println!("  After QR-code login, copy the complete callback URL from the");
+    println!("  browser address bar and paste it here. The URL must contain `code=`.");
+    println!("  The program will also detect a newly copied callback URL automatically.");
     println!("  If the browser did not open, visit this URL manually:");
     println!("  {login_url}");
     println!("=======================================================");
@@ -476,15 +478,54 @@ fn prompt_callback_url(login_url: &str) -> Result<String> {
     print!("  Callback URL: ");
     use std::io::Write;
     std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .context("failed to read callback URL from stdin")?;
-    let url = line.trim().to_string();
-    if url.is_empty() {
-        return Err(anyhow!("no callback URL entered"));
+
+    #[cfg(target_os = "linux")]
+    {
+        prompt_callback_linux()
     }
-    Ok(url)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("failed to read callback URL from stdin")?;
+        let url = line.trim().to_string();
+        if url.is_empty() {
+            return Err(anyhow!("no callback URL entered"));
+        }
+        Ok(url)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prompt_callback_linux() -> Result<String> {
+    let initial_clipboard = read_callback_from_clipboard();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = std::io::stdin()
+            .read_line(&mut line)
+            .map(|_| line.trim().to_string());
+        let _ = tx.send(result);
+    });
+
+    loop {
+        if let Ok(result) = rx.try_recv() {
+            let line = result.context("failed to read callback URL from stdin")?;
+            if line.is_empty() {
+                return Err(anyhow!("no callback URL entered"));
+            }
+            return Ok(line);
+        }
+        if let Some(url) = read_callback_from_clipboard()
+            && initial_clipboard.as_deref() != Some(url.as_str())
+            && is_callback_url(&url)
+        {
+            println!("\n[login] Using callback URL detected in the clipboard.");
+            return Ok(url);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 }
 
 fn open_browser(url: &str) {
@@ -505,6 +546,34 @@ fn open_browser(url: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_callback_from_clipboard() -> Option<String> {
+    let commands: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    for (program, args) in commands {
+        let output = match std::process::Command::new(program).args(*args).output() {
+            Ok(output) => output,
+            Err(_) => continue,
+        };
+        if output.status.success() {
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !value.is_empty() && value.len() <= 16 * 1024 {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_callback_url(value: &str) -> bool {
+    (value.starts_with("https://") || value.starts_with("http://"))
+        && extract_query_param(value, "code").is_some()
+}
+
 fn extract_query_param(url: &str, key: &str) -> Option<String> {
     let query = url.split_once('?')?.1;
     for part in query.split('&') {
@@ -514,4 +583,20 @@ fn extract_query_param(url: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_callback_url_with_code() {
+        assert!(is_callback_url(
+            "https://svpnsso.xmu.edu.cn/is/login/callback?state=xmu&code=abc"
+        ));
+        assert!(!is_callback_url(
+            "https://svpnsso.xmu.edu.cn/is/login/callback"
+        ));
+        assert!(!is_callback_url("not a URL"));
+    }
 }

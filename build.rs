@@ -12,7 +12,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = manifest_dir.join("native");
 
-    for f in ["ovpn_shim.cpp", "ovpn_ffi.h", "CMakeLists.txt"] {
+    for f in [
+        "ovpn_shim.cpp",
+        "ovpn_linux_agent.cpp",
+        "ovpn_ffi.h",
+        "CMakeLists.txt",
+    ] {
         println!("cargo:rerun-if-changed={}", native.join(f).display());
     }
     println!("cargo:rerun-if-changed=build.rs");
@@ -60,7 +65,27 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         dst.join("lib").display()
     );
-    println!("cargo:rustc-link-lib=dylib=ovpnffi");
+    match target_os.as_str() {
+        "windows" => {
+            let import_lib = dst.join("lib").join("ovpnffi.lib");
+            assert!(
+                import_lib.is_file(),
+                "CMake did not produce the ovpnffi import library at {}",
+                import_lib.display()
+            );
+            println!("cargo:rustc-link-arg={}", import_lib.display());
+        }
+        "macos" => {
+            let dylib = dst.join("lib").join("libovpnffi.dylib");
+            assert!(
+                dylib.is_file(),
+                "CMake did not produce libovpnffi.dylib at {}",
+                dylib.display()
+            );
+            println!("cargo:rustc-link-arg={}", dylib.display());
+        }
+        _ => println!("cargo:rustc-link-lib=dylib=ovpnffi"),
+    }
 
     // arm64 Linux 特判：补上 libovpnffi.so 依赖但没有传递出来的 jsoncpp/C++ runtime。
     if target_os == "linux" && target_arch == "aarch64" {
@@ -102,12 +127,19 @@ fn embed_uac_manifest() {
 /// a global install.
 fn stage_runtime_libs(install_dir: &Path, vcpkg_root: &Path, triplet: &str, target_os: &str) {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    // OUT_DIR = target/<profile>/build/<pkg>-<hash>/out  ->  exe dir is 3 up.
-    let Some(exe_dir) = out_dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-    else {
+    // Locate the profile output directory by name. Cargo's build-script
+    // directory depth has changed over time, so counting parent() calls is
+    // brittle; OUT_DIR always sits below target/<profile>/.
+    let profile = env::var("PROFILE").expect("PROFILE is set by cargo");
+    let Some(exe_dir) = out_dir.ancestors().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == profile)
+    }) else {
+        println!(
+            "cargo:warning=could not locate profile output directory below {}",
+            out_dir.display()
+        );
         return;
     };
 

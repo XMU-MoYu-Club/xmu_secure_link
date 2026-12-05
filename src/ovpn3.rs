@@ -78,7 +78,9 @@ extern "C" fn log_trampoline(user: *mut c_void, text: *const c_char) {
         return;
     }
     let sink = unsafe { &*(user as *const Sink) };
-    let line = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+    let line = unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
     let _ = sink.tx.send(Msg::Log(line));
 }
 
@@ -202,7 +204,9 @@ fn check(rc: c_int, msg: *mut c_char, what: &str) -> Result<()> {
     let detail = if msg.is_null() {
         String::new()
     } else {
-        let s = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { ovpn_string_free(msg) };
         s
     };

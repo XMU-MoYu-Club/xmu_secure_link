@@ -62,7 +62,7 @@ OpenVPN3 核心不认识 `app`（我们在配置里写了 `ignore-unknown-option
 
 ## 4. 客户端实现（本项目做了什么）
 
-分三步，全部在 `src/main.rs`：
+以 Windows 为例，这三步在 `src/main.rs`；Linux 会把网络配置请求发送给 `src/linux_agent.rs` 启动的特权 helper：
 
 ### 4.1 从日志流里解析 `app` 目标 — `parse_app_route`
 
@@ -103,7 +103,7 @@ netsh interface ipv4 add route prefix=<CIDR> interface=<11> nexthop=172.18.80.1 
 
 ## 5. 退出时的清理
 
-应用优雅退出（Ctrl-C / 致命错误 / 服务器断开）时，`remove_app_routes` 会把装过的每条路由删掉：
+应用优雅退出（Ctrl-C / 致命错误 / 服务器断开）时，Windows 的 `remove_app_routes` 或 Linux helper 会把装过的每条路由删掉：
 
 ```
 netsh interface ipv4 delete route prefix=<CIDR> interface=<11> store=active
@@ -139,10 +139,10 @@ debug 构建会在 CONNECTED 后自动探测两个「只有走隧道才到得了
 这套「服务端下发 ACL → 客户端转成接口路由」的模式可以照搬到任何 split-tunnel 客户端：
 
 1. **拿到允许清单**：可能来自专有 push 选项（本例的 `app`）、配置 API、或标准 `route` 指令。
-2. **拿到隧道接口标识**：接口 index + 网关 IP（连接成功事件 / ifconfig 里都有）。
+2. **拿到隧道接口标识**：Windows 使用接口 index，Linux 使用 TUN 名称，同时取得网关 IP（连接成功事件里都有）。
 3. **逐条加主机路由**，钉在隧道接口上，nexthop 设隧道网关：
    - Windows：`netsh interface ipv4 add route prefix=… interface=… nexthop=… store=active`
-   - Linux：`ip route add <cidr> dev <tun> [via <gw>]`
+   - Linux：`ip -4 route add <cidr> via <gw> dev <tun>`
    - macOS：`route add -net <cidr> -interface <utun>`
 4. **退出时按相同清单删除**，并依赖接口 teardown 兜底。
 5. 想要「全局代理」而非分流，则改为下发/安装 `0.0.0.0/1` + `128.0.0.0/1`（等价 redirect-gateway，避免覆盖 `0.0.0.0/0` 与服务器路由打架）。
@@ -155,8 +155,10 @@ debug 构建会在 CONNECTED 后自动探测两个「只有走隧道才到得了
 | --- | --- |
 | 解析 `app` 目标 | `src/main.rs` `parse_app_route` |
 | 解析接口/网关 | `src/main.rs` `parse_connected_info` |
-| 安装路由（详细日志） | `src/main.rs` `install_app_routes` |
-| 退出清理路由 | `src/main.rs` `remove_app_routes` |
+| 安装路由（Windows） | `src/main.rs` `install_app_routes` |
+| 安装路由（Linux） | `src/linux_agent.rs` + `src/linux_net.rs` |
+| 退出清理路由 | `src/main.rs` / Linux helper |
 | 端到端探测（仅 debug） | `src/main.rs` `probe_ftp` / `probe_ssh` |
 | OpenVPN3 日志回调（app 选项来源） | `src/ovpn3.rs` 日志 trampoline |
 | 生成 profile / peer-info | `src/config.rs` `generate` |
+| Linux 路由、DNS 与清理 | `src/linux_net.rs` |
