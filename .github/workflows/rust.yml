@@ -25,7 +25,9 @@ jobs:
             matrix:
                 include:
                     - target: x86_64-unknown-linux-gnu
-                      os: ubuntu-latest
+                      # Build against the oldest supported x86_64 glibc baseline
+                      # rather than whatever Ubuntu "latest" currently means.
+                      os: ubuntu-22.04
                       triplet: x64-linux-dynamic
                     - target: aarch64-unknown-linux-gnu
                       os: ubuntu-24.04-arm
@@ -125,7 +127,45 @@ jobs:
                       -C link-arg=-lstdc++ \
                       -C link-arg=-Wl,--as-needed"
                   fi
-                    cargo build --release --target ${{ matrix.target }}
+                    cargo build --release --target ${{ matrix.target }} --bins
+
+            - name: Test (Linux)
+              if: runner.os == 'Linux'
+              shell: bash
+              run: |
+                  if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+                      export VCPKG_LIB="$VCPKG_ROOT/installed/${{ matrix.triplet }}/lib"
+                      export LIBRARY_PATH="$VCPKG_LIB:$LIBRARY_PATH"
+                      export LD_LIBRARY_PATH="$VCPKG_LIB:$LD_LIBRARY_PATH"
+                      export RUSTFLAGS="-L native=$VCPKG_LIB \
+                      -C link-arg=-Wl,-rpath-link,$VCPKG_LIB \
+                      -C link-arg=-Wl,--no-as-needed \
+                      -C link-arg=-ljsoncpp \
+                      -C link-arg=-lssl \
+                      -C link-arg=-lcrypto \
+                      -C link-arg=-lstdc++ \
+                      -C link-arg=-Wl,--as-needed"
+                  fi
+                  cargo test --release --offline --target ${{ matrix.target }}
+
+            - name: Verify Linux runtime linkage
+              if: runner.os == 'Linux'
+              shell: bash
+              run: |
+                  reldir="target/${{ matrix.target }}/release"
+                  unresolved="$(env -u LD_LIBRARY_PATH ldd "$reldir/xmu_secure_link" | grep 'not found' || true)"
+                  if [ -n "$unresolved" ]; then
+                    echo "$unresolved"
+                    echo "Linux release has unresolved shared-library dependencies"
+                    exit 1
+                  fi
+                  helper_unresolved="$(env -u LD_LIBRARY_PATH ldd "$reldir/xmu_secure_link_agent" | grep 'not found' || true)"
+                  if [ -n "$helper_unresolved" ]; then
+                    echo "$helper_unresolved"
+                    echo "Linux network helper has unresolved shared-library dependencies"
+                    exit 1
+                  fi
+                  readelf -d "$reldir/libovpnffi.so" | grep -q 'RUNPATH.*\$ORIGIN'
 
             - name: Package
               id: package
@@ -138,6 +178,9 @@ jobs:
                     ( cd "$reldir" && 7z a "$GITHUB_WORKSPACE/dist/$name.zip" xmu_secure_link.exe *.dll )
                   else
                     files="xmu_secure_link"
+                    if [ "${{ runner.os }}" = "Linux" ]; then
+                      files="$files xmu_secure_link_agent"
+                    fi
                     for f in "$reldir"/*.so "$reldir"/*.so.* "$reldir"/*.dylib; do
                       [ -e "$f" ] && files="$files $(basename "$f")"
                     done

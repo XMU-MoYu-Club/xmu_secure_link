@@ -43,6 +43,26 @@ if (WIN32)
     set_target_properties(ovpnffi PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif ()
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Route Linux TUN setup through TunBuilderBase. The FFI shim sends
+    # TunBuilderCapture JSON to the root helper and receives the configured TUN
+    # fd back over SCM_RIGHTS, so the main process stays unprivileged.
+    target_sources(ovpnffi PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/ovpn_linux_agent.cpp)
+    target_compile_definitions(ovpnffi PRIVATE
+        USE_TUN_BUILDER)
+endif ()
+
+# The Rust executable is linked with $ORIGIN, but that RUNPATH is not inherited
+# by libovpnffi.so when resolving its own dependencies. Bake the same relative
+# search path into the native library so a packaged Linux build can find the
+# staged OpenSSL/jsoncpp/lz4 libraries without LD_LIBRARY_PATH.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(ovpnffi PROPERTIES
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN")
+endif ()
+
 install(TARGETS ovpnffi
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib

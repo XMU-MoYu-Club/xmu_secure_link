@@ -4,7 +4,83 @@ mod crypto;
 mod ovpn3;
 mod state;
 
+#[cfg(not(target_os = "linux"))]
+use std::collections::HashSet;
+
 use anyhow::{Result, anyhow};
+#[cfg(target_os = "linux")]
+use xmu_secure_link::linux_agent;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConnectedInfo {
+    tun_name: Option<String>,
+    interface_index: Option<String>,
+    gateway: String,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct InstalledRoutes {
+    interface: String,
+    gateway: String,
+    cidrs: Vec<String>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for InstalledRoutes {
+    fn drop(&mut self) {
+        remove_app_routes(self);
+    }
+}
+
+#[derive(Default)]
+struct NetworkSession {
+    #[cfg(not(target_os = "linux"))]
+    routes: Option<InstalledRoutes>,
+    #[cfg(target_os = "linux")]
+    agent: Option<linux_agent::AgentProcess>,
+}
+
+impl NetworkSession {
+    #[cfg(target_os = "linux")]
+    fn start_privileged_helper(&mut self) -> Result<()> {
+        self.agent = Some(linux_agent::AgentProcess::start()?);
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(mut agent) = self.agent.take() {
+            agent.shutdown();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Dropping the route set removes only routes that this process added.
+            self.routes.take();
+        }
+    }
+
+    fn cleanup_network(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(agent) = self.agent.as_ref() {
+            match agent.cleanup_network() {
+                Ok(()) => {}
+                Err(err) => {
+                    eprintln!("[netcfg] failed to clean up Linux network state: {err:#}")
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.routes.take();
+        }
+    }
+}
+
+impl Drop for NetworkSession {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -16,7 +92,20 @@ async fn main() -> Result<()> {
     }
     println!("=======================================================");
 
+    // Register before launching the privileged helper. Some sudo/terminal
+    // combinations deliver Ctrl-C only to the helper; the helper forwards it
+    // to this PID, which must already have a graceful signal handler.
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     warn_if_not_privileged();
+    #[cfg(target_os = "linux")]
+    {
+        xmu_secure_link::linux_net::preflight();
+        linux_agent::recover_stale_dns_if_needed()?;
+    }
 
     let data_dir = state::data_dir()?;
     let mut api = api::SecureLinkApi::new(&data_dir)?;
@@ -51,6 +140,10 @@ async fn main() -> Result<()> {
         &generated.peer_info,
     )?;
 
+    let mut network = NetworkSession::default();
+    #[cfg(target_os = "linux")]
+    network.start_privileged_helper()?;
+
     // connect() blocks until the session ends; run it off the async runtime.
     let handle = vpn.handle();
     let mut connect = tokio::task::spawn_blocking(move || ovpn3::run_connect(handle));
@@ -61,8 +154,7 @@ async fn main() -> Result<()> {
     // ignores), not as routes. Collect those destinations from the log stream
     // and install host routes for them once the interface is up.
     let mut app_routes: Vec<String> = Vec::new();
-    // (interface index, CIDRs we installed) — used to tear them down on exit.
-    let mut installed_routes: Option<(String, Vec<String>)> = None;
+    let mut dns_servers: Vec<String> = Vec::new();
     let outcome = loop {
         tokio::select! {
             // The blocking connect() finished (clean exit or error) — report it.
@@ -72,6 +164,9 @@ async fn main() -> Result<()> {
                     for physical in line.split('\n') {
                         if let Some(cidr) = parse_app_route(physical) {
                             app_routes.push(cidr);
+                        }
+                        if let Some(server) = parse_dns_server(physical) {
+                            dns_servers.push(server);
                         }
                     }
                     println!("[ovpn] {line}");
@@ -86,10 +181,13 @@ async fn main() -> Result<()> {
                         "CONNECTED" => {
                             println!(">> VPN connected");
                             match parse_connected_info(&ev.info) {
-                                Some((if_index, gateway)) => {
-                                    let cidrs =
-                                        install_app_routes(&app_routes, &if_index, &gateway);
-                                    installed_routes = Some((if_index, cidrs));
+                                Some(connected) => {
+                                    configure_network(
+                                        &mut network,
+                                        &connected,
+                                        &app_routes,
+                                        &dns_servers,
+                                    );
                                 }
                                 None => println!(
                                     "[route] could not parse interface/gateway from CONNECTED \
@@ -117,8 +215,31 @@ async fn main() -> Result<()> {
                 // the connect task itself completes.
                 None => {}
             },
-            _ = tokio::signal::ctrl_c(), if !stopping => {
+            _ = async {
+                #[cfg(unix)]
+                {
+                    sigint.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }, if !stopping => {
                 println!("\nDisconnecting...");
+                vpn.stop();
+                stopping = true;
+            }
+            _ = async {
+                #[cfg(unix)]
+                {
+                    sigterm.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<()>().await;
+                }
+            }, if !stopping => {
+                println!("\nReceived termination signal, disconnecting...");
                 vpn.stop();
                 stopping = true;
             }
@@ -133,11 +254,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Tear down the split-tunnel routes we added. (The DCO interface teardown
-    // also drops them, but remove explicitly so nothing lingers on early exit.)
-    if let Some((if_index, cidrs)) = installed_routes {
-        remove_app_routes(&if_index, &cidrs);
-    }
+    // connect() has returned, so the OpenVPN worker has stopped writing.
+    // Restore DNS and remove routes while the TUN interface still exists, then
+    // release the client's last TUN fd, and finally stop the root helper.
+    network.cleanup_network();
+    drop(vpn);
+    network.cleanup();
 
     match outcome {
         Ok(Ok(())) => println!("VPN disconnected"),
@@ -163,16 +285,36 @@ fn parse_app_route(line: &str) -> Option<String> {
     }
 }
 
-/// Pull the VPN interface index and gateway out of the CONNECTED event info,
-/// e.g. `... gw=[172.18.80.1/] ... vpn_interface_index=11`.
-fn parse_connected_info(info: &str) -> Option<(String, String)> {
-    let if_index = info
+/// Extract pushed DNS servers from OpenVPN's `dhcp-option` log lines.
+fn parse_dns_server(line: &str) -> Option<String> {
+    if !line.contains("[dhcp-option]") || !line.contains("[DNS]") {
+        return None;
+    }
+    let after = line.split("[DNS]").nth(1)?.trim_start();
+    let server = after.strip_prefix('[')?.split(']').next()?.trim();
+    is_ipv4(server).then(|| server.to_string())
+}
+
+/// Pull the VPN interface name/index and gateway out of CONNECTED event info.
+///
+/// Windows supplies `vpn_interface_index=11`; Linux names the TUN interface in
+/// the common `on tun0/<address>` portion and does not set the Windows adapter
+/// index.
+fn parse_connected_info(info: &str) -> Option<ConnectedInfo> {
+    let tun_name = info
+        .split(" on ")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let interface_index = info
         .split("vpn_interface_index=")
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .trim()
-        .to_string();
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::trim)
+        .filter(|index| !index.is_empty())
+        .map(str::to_string);
     let gateway = info
         .split("gw=[")
         .nth(1)?
@@ -180,74 +322,107 @@ fn parse_connected_info(info: &str) -> Option<(String, String)> {
         .next()?
         .trim()
         .to_string();
-    if if_index.is_empty() || gateway.is_empty() {
+    if gateway.is_empty() || (tun_name.is_none() && interface_index.is_none()) {
         return None;
     }
-    Some((if_index, gateway))
+    Some(ConnectedInfo {
+        tun_name,
+        interface_index,
+        gateway,
+    })
 }
 
-/// Install host routes for the SecureLink split-tunnel destinations through the
-/// VPN interface so matching traffic is forwarded into the tunnel. Returns the
-/// deduplicated CIDRs that were processed (for later teardown). Needs the
-/// privileges the data plane already requires; failures (e.g. route exists) are
-/// non-fatal.
-fn install_app_routes(routes: &[String], if_index: &str, gateway: &str) -> Vec<String> {
-    use std::collections::HashSet;
+#[cfg(target_os = "linux")]
+fn configure_network(
+    network: &mut NetworkSession,
+    connected: &ConnectedInfo,
+    app_routes: &[String],
+    dns_servers: &[String],
+) {
+    let Some(agent) = network.agent.as_ref() else {
+        eprintln!("[netcfg] privileged network helper is not running");
+        return;
+    };
+    if connected.tun_name.is_none() {
+        eprintln!("[route] CONNECTED info did not contain a Linux TUN interface name");
+    }
+    if let Err(err) = agent.add_routes(app_routes) {
+        eprintln!("[route] failed to install Linux split-tunnel routes: {err:#}");
+    }
+    if let Err(err) = agent.set_dns(dns_servers) {
+        eprintln!("[dns] failed to configure resolver: {err:#}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_network(
+    network: &mut NetworkSession,
+    connected: &ConnectedInfo,
+    app_routes: &[String],
+    _dns_servers: &[String],
+) {
+    network.routes = install_app_routes(app_routes, connected);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unique_cidrs(routes: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
-    let unique: Vec<String> = routes
+    routes
         .iter()
         .filter(|c| seen.insert((*c).clone()))
         .cloned()
-        .collect();
+        .collect()
+}
 
+/// Install host routes for the SecureLink split-tunnel destinations through the
+/// VPN interface so matching traffic is forwarded into the tunnel.
+#[cfg(target_os = "windows")]
+fn install_app_routes(routes: &[String], connected: &ConnectedInfo) -> Option<InstalledRoutes> {
+    let unique = unique_cidrs(routes);
+    let if_index = connected.interface_index.as_deref()?;
     println!(
         "[route] installing {} split-tunnel route(s) via interface {if_index} (nexthop {gateway})",
-        unique.len()
+        unique.len(),
+        gateway = connected.gateway
     );
 
     let (mut added, mut existed, mut failed) = (0usize, 0usize, 0usize);
+    let mut installed = Vec::new();
     for cidr in &unique {
-        #[cfg(target_os = "windows")]
-        {
-            let out = std::process::Command::new("netsh")
-                .args([
-                    "interface",
-                    "ipv4",
-                    "add",
-                    "route",
-                    &format!("prefix={cidr}"),
-                    &format!("interface={if_index}"),
-                    &format!("nexthop={gateway}"),
-                    "store=active",
-                ])
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    added += 1;
-                    println!("[route]   + {cidr} -> if{if_index}");
-                }
-                Ok(o) => {
-                    let detail = netsh_message(&o);
-                    // netsh returns failure when the route already exists; treat
-                    // that as benign and surface anything else.
-                    if detail.contains("already exists") || detail.contains("已经存在") {
-                        existed += 1;
-                        println!("[route]   = {cidr} (already present)");
-                    } else {
-                        failed += 1;
-                        eprintln!("[route]   ! {cidr}: {detail}");
-                    }
-                }
-                Err(e) => {
+        let out = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                &format!("prefix={cidr}"),
+                &format!("interface={if_index}"),
+                &format!("nexthop={}", connected.gateway),
+                "store=active",
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                added += 1;
+                installed.push(cidr.clone());
+                println!("[route]   + {cidr} -> if{if_index}");
+            }
+            Ok(o) => {
+                let detail = netsh_message(&o);
+                // netsh returns failure when the route already exists; treat
+                // that as benign and surface anything else.
+                if detail.contains("already exists") || detail.contains("已经存在") {
+                    existed += 1;
+                    println!("[route]   = {cidr} (already present)");
+                } else {
                     failed += 1;
-                    eprintln!("[route]   ! {cidr}: failed to run netsh: {e}");
+                    eprintln!("[route]   ! {cidr}: {detail}");
                 }
             }
-        }
-        #[cfg(all(unix, not(target_os = "windows")))]
-        {
-            // Route installation is platform-specific; not yet implemented for non-Windows.
-            let _ = (cidr, if_index, gateway);
+            Err(e) => {
+                failed += 1;
+                eprintln!("[route]   ! {cidr}: failed to run netsh: {e}");
+            }
         }
     }
 
@@ -255,42 +430,60 @@ fn install_app_routes(routes: &[String], if_index: &str, gateway: &str) -> Vec<S
         "[route] done: {added} added, {existed} already present, {failed} failed (of {} total)",
         unique.len()
     );
-    unique
+    Some(InstalledRoutes {
+        interface: if_index.to_string(),
+        gateway: connected.gateway.clone(),
+        cidrs: installed,
+    })
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn install_app_routes(routes: &[String], _connected: &ConnectedInfo) -> Option<InstalledRoutes> {
+    let _ = routes;
+    None
 }
 
 /// Remove the split-tunnel routes installed by [`install_app_routes`].
-fn remove_app_routes(if_index: &str, cidrs: &[String]) {
-    if cidrs.is_empty() {
+#[cfg(not(target_os = "linux"))]
+fn remove_app_routes(routes: &InstalledRoutes) {
+    if routes.cidrs.is_empty() {
         return;
     }
-    println!("[route] removing {} split-tunnel route(s) on exit...", cidrs.len());
+    println!(
+        "[route] removing {} split-tunnel route(s) on exit...",
+        routes.cidrs.len()
+    );
+    let removed = remove_routes_platform(routes);
+    println!("[route] removed {removed}/{} route(s)", routes.cidrs.len());
+}
+
+#[cfg(target_os = "windows")]
+fn remove_routes_platform(routes: &InstalledRoutes) -> usize {
     let mut removed = 0usize;
-    for cidr in cidrs {
-        #[cfg(target_os = "windows")]
-        {
-            let ok = std::process::Command::new("netsh")
-                .args([
-                    "interface",
-                    "ipv4",
-                    "delete",
-                    "route",
-                    &format!("prefix={cidr}"),
-                    &format!("interface={if_index}"),
-                    "store=active",
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if ok {
-                removed += 1;
-            }
-        }
-        #[cfg(all(unix, not(target_os = "windows")))]
-        {
-            let _ = (cidr, if_index);
+    for cidr in &routes.cidrs {
+        let ok = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                &format!("prefix={cidr}"),
+                &format!("interface={}", routes.interface),
+                "store=active",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            removed += 1;
         }
     }
-    println!("[route] removed {removed}/{} route(s)", cidrs.len());
+    removed
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn remove_routes_platform(_routes: &InstalledRoutes) -> usize {
+    0
 }
 
 /// Combine netsh stdout/stderr into a single trimmed message for diagnostics.
@@ -432,7 +625,7 @@ fn warn_if_not_privileged() {
             );
         }
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: getuid is always safe to call.
         let uid = unsafe { libc_getuid() };
@@ -452,8 +645,60 @@ fn is_elevated_windows() -> bool {
         .is_ok()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 unsafe extern "C" {
     #[link_name = "getuid"]
     fn libc_getuid() -> u32;
+}
+
+fn is_ipv4(value: &str) -> bool {
+    value.split('.').count() == 4 && value.split('.').all(|octet| octet.parse::<u8>().is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_connected_info_without_adapter_index() {
+        let info = "user@219.229.81.217:10000 (219.229.81.217) via TCPv4 \
+                    on tun0/172.18.82.116/ gw=[172.18.80.1/] mtu=1500";
+        assert_eq!(
+            parse_connected_info(info),
+            Some(ConnectedInfo {
+                tun_name: Some("tun0".to_string()),
+                interface_index: None,
+                gateway: "172.18.80.1".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_windows_connected_info_with_adapter_index() {
+        let info = "user@219.229.81.217:10000 via TCPv4 on ovpn-dco-win/172.18.82.116/ \
+                    gw=[172.18.80.1/] mtu=1500 vpn_interface_index=11";
+        let parsed = parse_connected_info(info).unwrap();
+        assert_eq!(parsed.tun_name.as_deref(), Some("ovpn-dco-win"));
+        assert_eq!(parsed.interface_index.as_deref(), Some("11"));
+        assert_eq!(parsed.gateway, "172.18.80.1");
+    }
+
+    #[test]
+    fn parses_pushed_dns_server() {
+        let line = "129 [dhcp-option] [DNS] [210.34.0.18]";
+        assert_eq!(parse_dns_server(line).as_deref(), Some("210.34.0.18"));
+    }
+
+    #[test]
+    fn ignores_invalid_or_unrelated_dhcp_options() {
+        assert!(parse_dns_server("129 [dhcp-option] [DNS] [not-an-ip]").is_none());
+        assert!(parse_dns_server("129 [dhcp-option] [DOMAIN] [xmu.edu.cn]").is_none());
+        assert!(parse_dns_server("129 [app] [[addr:121.192.180.236/32]]").is_none());
+    }
+
+    #[test]
+    fn parses_app_acl_route() {
+        let line = "129 [app] [[addr:121.192.180.236/32][proto:any] [port:21]]";
+        assert_eq!(parse_app_route(line).as_deref(), Some("121.192.180.236/32"));
+    }
 }

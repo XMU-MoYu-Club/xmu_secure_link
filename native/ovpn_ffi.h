@@ -52,6 +52,19 @@ char *ovpn_platform(void);
 
 void ovpn_string_free(char *s);
 
+/* Linux helper: configure a TUN interface from TunBuilderCapture JSON.
+ * Returns the TUN fd on success or -1 on error. Strings are heap allocated and
+ * must be freed with ovpn_string_free(). Only used by the privileged helper. */
+int ovpn_linux_tun_setup(const char *tun_json,
+                         const char *config_json,
+                         char **config_out,
+                         char **log_out,
+                         char **iface_out,
+                         char **error_out);
+
+/* Linux helper: remove routes/DNS state owned by the TUN setup object. */
+int ovpn_linux_tun_destroy(char **log_out, char **error_out);
+
 #ifdef __cplusplus
 }
 #endif
